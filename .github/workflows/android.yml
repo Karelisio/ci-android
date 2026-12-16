@@ -190,8 +190,7 @@ jobs:
           mkdir -p out && cp app/build/outputs/apk/release/app-release.apk "out/$OUT"
           if (( ${#sign[@]} )); then
             APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
-            "$APKSIGNER" verify --print-certs "out/$OUT" | grep -i 'SHA-256' || true
-            got="$("$APKSIGNER" verify --print-certs "out/$OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -1)"
+            got="$("$APKSIGNER" verify --print-certs "out/$OUT" | sed -nE 's/^(V[0-9.]+ )?Signer( #1)?:? certificate SHA-256 digest: //p' | head -1)"
             want="$(keytool -exportcert -keystore "$KS" -storepass "$KS_PASS" -alias "$KEY_ALIAS" | sha256sum | cut -d' ' -f1)"
             [[ -n "$got" && "$got" == "$want" ]] || { echo "::error::APK non signé avec le keystore fourni (APK $got, keystore $want)."; exit 1; }
             echo "signed=true" >> "$GITHUB_OUTPUT"
@@ -263,7 +262,7 @@ jobs:
           set -euo pipefail
           [[ -s "$APK" ]] || { echo "::error::$APK absent de l'artefact."; exit 1; }
           APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
-          cert() { "$APKSIGNER" verify --print-certs "$1" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -1; }
+          cert() { "$APKSIGNER" verify --print-certs "$1" | sed -nE 's/^(V[0-9.]+ )?Signer( #1)?:? certificate SHA-256 digest: //p' | head -1; }
           new="$(cert "$APK")"
           [[ -n "$new" ]] || { echo "::error::APK non signé."; exit 1; }
           asset="$(gh api "repos/$R/releases/latest" --jq '[.assets[] | select(.name | endswith(".apk"))][0].id' 2>/dev/null || true)"
