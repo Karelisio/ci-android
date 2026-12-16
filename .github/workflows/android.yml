@@ -1,0 +1,311 @@
+# Workflow réutilisable : tests, lint, APK signé et release des applis Android.
+# PR : trois jobs en parallèle ; si tout est vert, l'APK signé est conservé sous apk-<tree git>.
+# main : l'APK de la PR (même tree) est publié tel quel ; sinon build complet.
+name: Android
+
+on:
+  workflow_call:
+    inputs:
+      apk-name:
+        description: "Préfixe de l'APK et du titre de release (ex. Bulle → Bulle-v1.2.3.apk)"
+        type: string
+        required: true
+      gradle-args:
+        description: "Propriétés Gradle ajoutées à chaque appel (ex. -Pfoo=bar)"
+        type: string
+        default: ""
+    secrets:
+      keystore-base64:
+        required: false
+      keystore-password:
+        required: false
+      key-alias:
+        required: false
+      key-password:
+        required: false
+
+# Un nouveau push annule le run précédent de la même PR ; ailleurs chaque run est unique
+# (jamais annulé : une release pourrait être perdue).
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GRADLE_ARGS: ${{ inputs.gradle-args }}
+
+jobs:
+  prep:
+    name: préparation
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.d.outputs.version }}
+      tree: ${{ steps.d.outputs.tree }}
+      build: ${{ steps.d.outputs.build }}
+      publish: ${{ steps.d.outputs.publish }}
+      run_id: ${{ steps.d.outputs.run_id }}
+      cache: ${{ steps.d.outputs.cache }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Décider
+        id: d
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          MAIN: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          V="$(tr -d '[:space:]' < VERSION)"
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::VERSION doit être X.Y.Z (lu : '$V')"; exit 1; }
+          TREE="$(git rev-parse 'HEAD^{tree}')"
+          DOCS='^(README[^/]*|docs/.*|\.claude/.*)$'
+          GRADLE='(^|/)[^/]*\.gradle(\.kts)?$|^gradle/|^gradle\.properties$|^gradlew'
+          build=false publish=false cache=false run_id="$GITHUB_RUN_ID"
+
+          if [[ "$EVENT" == pull_request ]]; then
+            files="$(gh api "repos/$R/pulls/$PR/files" --paginate --jq '.[].filename')"
+            if grep -qvE "$DOCS" <<< "$files"; then build=true; else echo "Doc seule : pas de build."; fi
+          elif [[ "$EVENT" == schedule ]]; then
+            cache=true
+          elif [[ "$GITHUB_REF" != "$MAIN" ]]; then
+            build=true
+          else
+            # Cache Gradle à régénérer si les fichiers Gradle ont changé (ou lancement manuel).
+            if [[ "$EVENT" == push && ! "$BEFORE" =~ ^0+$ ]]; then
+              files="$(gh api "repos/$R/compare/$BEFORE...$GITHUB_SHA" --jq '.files[].filename')" || files=gradle/
+              if grep -qE "$GRADLE" <<< "$files"; then cache=true; fi
+            else
+              cache=true
+            fi
+            if gh api "repos/$R/git/ref/tags/v$V" --silent 2>/dev/null; then
+              echo "Tag v$V présent : rien à publier."
+            else
+              publish=true build=true
+              # APK d'un run réussi de ce workflow, issu du dépôt (pas d'un fork), pour ce même tree.
+              WF="$(gh api "repos/$R/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id)"
+              for id in $(gh api "repos/$R/actions/artifacts?name=apk-$TREE&per_page=100" \
+                  --jq '.artifacts[] | select(.expired | not) | .workflow_run | select(.head_repository_id == .repository_id) | .id'); do
+                ok="$(gh api "repos/$R/actions/runs/$id" \
+                  --jq "select(.workflow_id == $WF and .conclusion == \"success\" and .head_repository.id == .repository.id) | .id")"
+                if [[ -n "$ok" ]]; then run_id="$id" build=false; break; fi
+              done
+              if [[ "$build" == false ]]; then echo "APK apk-$TREE repris du run $run_id : pas de Gradle."
+              else echo "Aucun APK vérifié pour ce tree : build complet."; fi
+            fi
+          fi
+          printf '%s\n' "version=$V" "tree=$TREE" "build=$build" "publish=$publish" "run_id=$run_id" "cache=$cache" | tee -a "$GITHUB_OUTPUT"
+
+  test:
+    name: tests
+    needs: prep
+    if: needs.prep.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.event_name != 'pull_request' }}
+      - run: ./gradlew --no-daemon testDebugUnitTest $GRADLE_ARGS
+
+  lint:
+    name: lint
+    needs: prep
+    if: needs.prep.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.event_name != 'pull_request' }}
+      - run: ./gradlew --no-daemon lintDebug $GRADLE_ARGS
+
+  apk:
+    name: apk
+    needs: prep
+    if: needs.prep.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      signed: ${{ steps.build.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.event_name != 'pull_request' }}
+      - name: Build APK release
+        id: build
+        env:
+          KS_B64: ${{ secrets.keystore-base64 }}
+          KS_PASS: ${{ secrets.keystore-password }}
+          KEY_ALIAS: ${{ secrets.key-alias }}
+          KEY_PASS: ${{ secrets.key-password }}
+          PUBLISH: ${{ needs.prep.outputs.publish }}
+          OUT: ${{ inputs.apk-name }}-v${{ needs.prep.outputs.version }}.apk
+        run: |
+          set -euo pipefail
+          sign=()
+          if [[ -n "$KS_B64" ]]; then
+            KS="$RUNNER_TEMP/release.jks"
+            base64 -d <<< "$KS_B64" > "$KS"
+            # Signature injectée : fonctionne quel que soit le signingConfig de l'appli.
+            sign=(-Pandroid.injected.signing.store.file="$KS" -Pandroid.injected.signing.store.password="$KS_PASS"
+                  -Pandroid.injected.signing.key.alias="$KEY_ALIAS" -Pandroid.injected.signing.key.password="$KEY_PASS")
+          elif [[ "$PUBLISH" == true ]]; then
+            echo "::error::Keystore absent : impossible de publier une release signée."; exit 1
+          else
+            echo "::warning::Pas de keystore : APK de vérification, non conservé."
+          fi
+          ./gradlew --no-daemon assembleRelease $GRADLE_ARGS "${sign[@]}"
+          mkdir -p out && cp app/build/outputs/apk/release/app-release.apk "out/$OUT"
+          if (( ${#sign[@]} )); then
+            APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
+            got="$("$APKSIGNER" verify --print-certs "out/$OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+            want="$(keytool -exportcert -keystore "$KS" -storepass "$KS_PASS" -alias "$KEY_ALIAS" | sha256sum | cut -d' ' -f1)"
+            [[ -n "$got" && "$got" == "$want" ]] || { echo "::error::APK non signé avec le keystore fourni."; exit 1; }
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: steps.build.outputs.signed == 'true'
+        with:
+          name: apk-build
+          path: out/*.apk
+          retention-days: 1
+          if-no-files-found: error
+
+  valide:
+    name: valide
+    needs: [prep, test, lint, apk]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Bilan
+        env:
+          PREP: ${{ needs.prep.result }}
+          BUILD: ${{ needs.prep.outputs.build }}
+          RESULTS: ${{ needs.test.result }} ${{ needs.lint.result }} ${{ needs.apk.result }}
+        run: |
+          [[ "$PREP" == success ]] || { echo "::error::préparation : $PREP"; exit 1; }
+          [[ "$BUILD" == true ]] || { echo "Pas de build à vérifier."; exit 0; }
+          for r in $RESULTS; do [[ "$r" == success ]] || { echo "::error::tests/lint/apk : $RESULTS"; exit 1; }; done
+      # Tout est vert : l'APK signé est conservé sous l'empreinte du tree testé.
+      - uses: actions/download-artifact@v8
+        if: needs.prep.outputs.build == 'true' && needs.apk.outputs.signed == 'true'
+        with:
+          name: apk-build
+          path: out
+      - uses: actions/upload-artifact@v7
+        if: needs.prep.outputs.build == 'true' && needs.apk.outputs.signed == 'true'
+        with:
+          name: apk-${{ needs.prep.outputs.tree }}
+          path: out/*.apk
+          retention-days: 14
+          if-no-files-found: error
+
+  publish:
+    name: publication
+    needs: [prep, valide]
+    if: always() && needs.prep.outputs.publish == 'true' && needs.valide.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: apk-${{ needs.prep.outputs.tree }}
+          run-id: ${{ needs.prep.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: out
+      - name: Vérifier la signature (identique à la dernière release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          APK: out/${{ inputs.apk-name }}-v${{ needs.prep.outputs.version }}.apk
+        run: |
+          set -euo pipefail
+          [[ -s "$APK" ]] || { echo "::error::$APK absent de l'artefact."; exit 1; }
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
+          cert() { "$APKSIGNER" verify --print-certs "$1" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p'; }
+          new="$(cert "$APK")"
+          [[ -n "$new" ]] || { echo "::error::APK non signé."; exit 1; }
+          asset="$(gh api "repos/$R/releases/latest" --jq '[.assets[] | select(.name | endswith(".apk"))][0].id' 2>/dev/null || true)"
+          if [[ -z "$asset" || "$asset" == null ]]; then
+            echo "::warning::Aucune release précédente : signature non comparée ($new)."; exit 0
+          fi
+          gh api -H "Accept: application/octet-stream" "repos/$R/releases/assets/$asset" > "$RUNNER_TEMP/prev.apk"
+          old="$(cert "$RUNNER_TEMP/prev.apk")"
+          [[ "$new" == "$old" ]] || { echo "::error::Signature différente de la dernière release ($new ≠ $old)."; exit 1; }
+          echo "Signature conforme : $new"
+      - name: Publier la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          V: ${{ needs.prep.outputs.version }}
+          NAME: ${{ inputs.apk-name }}
+        run: |
+          set -euo pipefail
+          awk -v v="$V" '$0 ~ "^## " { if (found) exit; if ($2 == v) { found=1; next } } found { print }' \
+            CHANGELOG.md > "$RUNNER_TEMP/notes.md" 2>/dev/null || true
+          [[ -s "$RUNNER_TEMP/notes.md" ]] || echo "Version $V" > "$RUNNER_TEMP/notes.md"
+          gh release create "v$V" out/*.apk -R "$R" --target "$GITHUB_SHA" \
+            --title "$NAME $V" --notes-file "$RUNNER_TEMP/notes.md" --latest
+
+  # Régénère le cache Gradle de main (programmé ou fichiers Gradle modifiés). Ne bloque pas la release.
+  cache:
+    name: cache gradle
+    needs: prep
+    if: needs.prep.outputs.cache == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-write-only: true
+      - run: |
+          ./gradlew --no-daemon --continue testDebugUnitTest lintDebug assembleRelease $GRADLE_ARGS \
+            || echo "::warning::Échec d'une tâche : cache tout de même enregistré."
