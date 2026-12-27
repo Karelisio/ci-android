@@ -265,7 +265,7 @@ jobs:
           cert() { "$APKSIGNER" verify --print-certs "$1" | sed -nE 's/^(V[0-9.]+ )?Signer( #1)?:? certificate SHA-256 digest: //p' | head -1; }
           new="$(cert "$APK")"
           [[ -n "$new" ]] || { echo "::error::APK non signé."; exit 1; }
-          asset="$(gh api "repos/$R/releases/latest" --jq '[.assets[] | select(.name | endswith(".apk"))][0].id' 2>/dev/null || true)"
+          asset="$(gh api "repos/$R/releases" --jq '[.[] | select(.draft or .prerelease | not) | .assets[] | select(.name | endswith(".apk"))][0].id')"
           if [[ -z "$asset" || "$asset" == null ]]; then
             echo "::warning::Aucune release précédente : signature non comparée ($new)."; exit 0
           fi
